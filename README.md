@@ -23,6 +23,10 @@
    可立即在同一连接上开新流下载。
 7. 页面实时显示每路流的**已消费字节、待消费（缓冲）字节、接收窗口余量和
    SHA-256 校验结果**，并提供已完成文件的下载入口。
+8. **复位立即生效、可马上开始下一轮**：复位不等待旧连接收尾，旧连接迟到的
+   断开消息按「连接代际号」丢弃，绝不会关掉新一轮的连接；旧一轮发出的
+   「继续/取消」请求若在复位后才到达，页面提示**操作已过期**，新一轮同号流
+   保持原状（同号流号会复用，轮次号用于隔离两轮操作）。
 
 ## 目录结构
 
@@ -42,6 +46,7 @@
 │   └── templates/index.html  # 状态面板（自动 1s 轮询）
 └── tests/
     ├── e2e_test.py           # 36 项端到端断言
+    ├── reset_race_test.py    # 复位竞态回归：旧断开不误伤新连接、过期请求隔离
     └── frame_stress_test.py  # 帧级单连接验证 + 4 路并发/取消压力测试
 ```
 
@@ -53,7 +58,10 @@ docker compose up --build
 ```
 
 - `sender` 监听容器内 8080（h2c，不对宿主机暴露）；
-- `receiver` 监听 5000 并映射到宿主机，页面与 API 都在这里。
+- `receiver` 监听 5000 并映射到宿主机，页面与 API 都在这里；
+- compose 为 `sender` 配置了 TCP 健康检查，`receiver` 会等发送端真正开始
+  监听后再启动（`depends_on: condition: service_healthy`），避免首次打开页面
+  时连接被拒；接收端也有 `/api/status` 健康检查。
 
 页面操作顺序建议：
 
@@ -61,7 +69,10 @@ docker compose up --build
 2. 观察流 3 缓冲撑到 65,536、流接收窗口余量变 0，而流 1 已完成、哈希一致；
 3. 点流 3 的 **继续（沿原流收齐）**，文件收齐后 SHA-256 显示一致，可下载；
 4. 复位后再启动，点流 3 的 **取消（RST_STREAM）**，再用顶部
-   **同连接新开 file-a/file-b 流**，验证连接未断、新流可完整下载。
+   **同连接新开 file-a/file-b 流**，验证连接未断、新流可完整下载；
+5. 反复点 **复位** 后立刻点 **启动演示**：上一轮的断开消息晚到也不会关掉
+   新连接，新一轮可立即开始；若在复位瞬间抢先点了「继续/取消」，复位后
+   才到达的请求会提示 **操作已过期**，新一轮同号流保持暂停原状。
 
 ## 本机不使用 Docker 运行
 
@@ -88,8 +99,14 @@ python receiver/app.py
 # 端到端（自动起停发送端，含 Flask API 冒烟，36 项断言）
 python tests/e2e_test.py
 
+# 复位竞态回归（旧断开不关新连接、过期请求隔离，32 项断言）
+python tests/reset_race_test.py
+
 # 帧级抓包 + 4 路并发取消压力测试
 python tests/frame_stress_test.py
+
+# 或一次跑完
+bash tests/run_all.sh
 ```
 
 ## HTTP API 速览
@@ -97,11 +114,11 @@ python tests/frame_stress_test.py
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/api/start` | 单连接开两路（file-a 自动 / file-b 暂停） |
-| `POST` | `/api/resume/<stream_id>` | 继续暂停流，沿原流收齐并校验 |
-| `POST` | `/api/cancel/<stream_id>` | RST_STREAM 取消，释放缓冲/句柄，连接保持 |
+| `POST` | `/api/resume/<stream_id>` | 继续暂停流，沿原流收齐并校验；body 可带 `{"generation":N}`，轮次不符返回 409 |
+| `POST` | `/api/cancel/<stream_id>` | RST_STREAM 取消，释放缓冲/句柄，连接保持；同样校验 `generation` |
 | `POST` | `/api/open` | body `{"file_name":"file-a"}`，同连接新开一路 |
-| `POST` | `/api/reset` | 关闭连接、清空所有流，下次启动重新建连 |
-| `GET` | `/api/status` | 全部流的消费/缓冲/窗口/哈希状态与事件日志 |
+| `POST` | `/api/reset` | 关闭连接、清空所有流、轮次 +1，下次启动重新建连（立即生效） |
+| `GET` | `/api/status` | 全部流的消费/缓冲/窗口/哈希状态、当前 `generation` 与事件日志 |
 | `GET` | `/download/<stream_id>` | 下载该流落盘的完整文件 |
 
 ## 关键设计说明
@@ -120,3 +137,11 @@ python tests/frame_stress_test.py
   `local_flow_control_window()` 是发送视角的出站窗口，二者含义不同。
 - **取消的释放语义**：发送端收到 `RST_STREAM` 后停止该流线程、关闭文件句柄；
   接收端清空 `bytearray` 缓冲、关闭落盘句柄，连接与其余流不受影响。
+- **复位的代际隔离**：每次建连递增「连接代际号」，读帧线程与事件处理只认
+  自己那一代连接。复位时先 `shutdown` 旧 socket 唤醒旧读线程，并立即作废
+  旧代际号；旧线程随后醒来处理的断开/迟到帧会因代际不符被丢弃，因此
+  **不会关闭复位后新建的连接**，也就无需等待旧连接收尾即可开始下一轮。
+- **轮次隔离过期操作**：每次复位递增 `generation`，`/api/status` 下发，
+  页面在「继续/取消」请求中带回。复位前发出的请求若在复位后才到达，
+  服务端以 `409 + expired=true` 拒绝并提示「操作已过期」，本轮复用的同号流
+  （流号从 1 重新开始）保持暂停/原状，不会被旧操作误改。

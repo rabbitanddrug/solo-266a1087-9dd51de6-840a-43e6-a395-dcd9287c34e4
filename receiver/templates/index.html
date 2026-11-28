@@ -82,7 +82,8 @@
 </div>
 
 <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">未连接</span>
-  <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b></span></div>
+  <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b>
+    | 轮次：<b id="generation">-</b></span></div>
 <div id="err" class="errbox"></div>
 
 <div class="grid" id="streams"></div>
@@ -95,6 +96,9 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const fmt = (n) => (n === null || n === undefined) ? '-' : n.toLocaleString('en-US');
+// 当前展示的轮次号，由 /api/status 下发；「继续/取消」随请求带回，
+// 复位后到达的旧请求会因轮次不符被拒绝，页面提示「操作已过期」。
+let currentGeneration = 0;
 
 async function call(url, body) {
   $('err').textContent = '';
@@ -102,7 +106,12 @@ async function call(url, body) {
                    : {method:'POST'};
   const r = await fetch(url, opt);
   const data = await r.json();
-  if (!r.ok) { $('err').textContent = data.error || ('HTTP ' + r.status); }
+  if (!r.ok) {
+    $('err').textContent = data.error || ('HTTP ' + r.status);
+    if (data.expired && data.current_generation !== undefined) {
+      currentGeneration = data.current_generation;
+    }
+  }
   return data;
 }
 
@@ -154,15 +163,17 @@ function renderStream(s) {
   </div>`;
 }
 
-async function act(url) { await call(url); await poll(); }
+async function act(url) { await call(url, {generation: currentGeneration}); await poll(); }
 
 async function poll() {
   const r = await fetch('/api/status');
   const st = await r.json();
+  if (typeof st.generation === 'number') currentGeneration = st.generation;
   $('conn-dot').className = 'dot' + (st.connected ? ' on' : '');
   $('conn-text').textContent = st.connected ? 'h2 连接已建立（单条 TCP 连接复用所有流）' : '连接未建立';
   $('conn-window').textContent = st.connection_inbound_window === null
       ? '-' : fmt(st.connection_inbound_window) + ' 字节';
+  $('generation').textContent = '第 ' + st.generation + ' 轮';
   if (st.connect_error) $('err').textContent = st.connect_error;
   $('streams').innerHTML = st.streams.map(renderStream).join('')
       || '<div class="hint">点击「启动演示」开始。</div>';

@@ -7,7 +7,7 @@ import os
 
 from flask import Flask, jsonify, render_template, request, send_file
 
-from h2_client import H2ClientManager
+from h2_client import ExpiredOperationError, H2ClientManager
 
 logging.basicConfig(
     level=os.environ.get("H2DEMO_LOG_LEVEL", "INFO"),
@@ -37,18 +37,45 @@ def start_demo():
 
 @app.post("/api/resume/<int:stream_id>")
 def resume(stream_id: int):
+    generation = _request_generation()
     try:
-        return jsonify(manager.resume(stream_id))
+        return jsonify(manager.resume(stream_id, generation=generation))
+    except ExpiredOperationError as exc:
+        return jsonify({"error": str(exc), "expired": True,
+                        "generation": exc.generation,
+                        "current_generation": exc.current_generation}), 409
     except KeyError:
         return jsonify({"error": f"流 {stream_id} 不存在"}), 404
 
 
 @app.post("/api/cancel/<int:stream_id>")
 def cancel(stream_id: int):
+    generation = _request_generation()
     try:
-        return jsonify(manager.cancel(stream_id))
+        return jsonify(manager.cancel(stream_id, generation=generation))
+    except ExpiredOperationError as exc:
+        return jsonify({"error": str(exc), "expired": True,
+                        "generation": exc.generation,
+                        "current_generation": exc.current_generation}), 409
     except KeyError:
         return jsonify({"error": f"流 {stream_id} 不存在"}), 404
+
+
+def _request_generation() -> int | None:
+    """从请求里取页面记录的轮次号；未携带时返回 None（视为当前轮）。"""
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict) and "generation" in payload:
+        try:
+            return int(payload["generation"])
+        except (TypeError, ValueError):
+            return None
+    raw = request.args.get("generation")
+    if raw is not None:
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    return None
 
 
 @app.post("/api/open")

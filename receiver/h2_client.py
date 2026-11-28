@@ -8,7 +8,10 @@
 - 一路流从暂停状态开始：DATA 只进缓冲、不写盘、不回 WINDOW_UPDATE，
   流窗口耗尽后发送端在该流上阻塞，但连接与其它流不受影响；
 - 「继续」沿原流消费缓冲并补齐后续 DATA，最终做整文件 SHA-256 校验；
-- 「取消」对该流发 RST_STREAM，释放缓冲与文件句柄，连接仍可开新流下载。
+- 「取消」对该流发 RST_STREAM，释放缓冲与文件句柄，连接仍可开新流下载；
+- 「复位」立即关闭旧连接并递增轮次，不等待旧读线程收尾；旧连接迟到的
+  断开消息按连接代际号丢弃，不会误伤复位后新建的连接；复位前发出的
+  继续/取消请求若在复位后才到，会因轮次不符被判为过期并拒绝。
 """
 from __future__ import annotations
 
@@ -38,6 +41,23 @@ LOG = logging.getLogger("receiver")
 
 # 每路流允许暂存的未消费正文上限
 MAX_BUFFERED = 64 * 1024
+
+
+class ExpiredOperationError(RuntimeError):
+    """「继续/取消」请求属于复位前的旧轮次，已过期。
+
+    页面在每轮操作的请求里带上生成号（generation）；复位后到达的旧请求
+    生成号与当前轮次不符，直接拒绝，绝不影响本轮同号流。
+    """
+
+    def __init__(self, stream_id: int, generation: int, current: int) -> None:
+        self.stream_id = stream_id
+        self.generation = generation
+        self.current_generation = current
+        super().__init__(
+            f"操作已过期：流 {stream_id} 的请求属于第 {generation} 轮，"
+            f"当前已是第 {current} 轮；本轮同号流保持原状"
+        )
 # 连接级接收窗口：多路共享，须大于单流上限，单流的 64KiB 约束由流窗口保证
 CONNECTION_WINDOW = 1024 * 1024
 # 演示用的两份文件
@@ -93,6 +113,9 @@ class H2ClientManager:
         self._wakeup = threading.Event()
         self._conn: H2Connection | None = None
         self._sock: socket.socket | None = None
+        # 当前连接的身份（每建一次连接 +1）。读循环/事件只认自己那一代连接，
+        # 旧连接的晚到事件（断开、RST 等）不会误伤复位后新建的连接与新流。
+        self._conn_epoch = 0
         self._reader: threading.Thread | None = None
         self._streams: dict[int, StreamState] = {}
         self._next_stream_id = 1
@@ -100,6 +123,8 @@ class H2ClientManager:
         self._connect_error: str | None = None
         self._log: list[str] = []
         self._demo_started = False
+        # 复位轮次：每次复位 +1。页面操作携带此号，旧轮请求复位后到达即过期。
+        self._generation = 0
 
     # ------------------------------------------------------------------ 日志
     def _note(self, msg: str) -> None:
@@ -140,18 +165,25 @@ class H2ClientManager:
         conn.increment_flow_control_window(CONNECTION_WINDOW - 65535, None)
         sock.sendall(conn.data_to_send())
 
+        # 新连接拥有新的身份号；此后旧连接的读循环/迟到事件都会被识别并丢弃
+        self._conn_epoch += 1
+        epoch = self._conn_epoch
         self._sock = sock
         self._conn = conn
         self._connected = True
         self._next_stream_id = 1
         self._reader = threading.Thread(
-            target=self._read_loop, name="h2-reader", daemon=True
+            target=self._read_loop, args=(epoch, sock),
+            name=f"h2-reader-{epoch}", daemon=True
         )
         self._reader.start()
-        self._note(f"已建立到 {self._host}:{self._port} 的单条 h2 连接，"
-                   f"初始流窗口={MAX_BUFFERED}，连接窗口={CONNECTION_WINDOW}")
+        self._note(f"已建立到 {self._host}:{self._port} 的单条 h2 连接"
+                   f"（第 {epoch} 代），初始流窗口={MAX_BUFFERED}，"
+                   f"连接窗口={CONNECTION_WINDOW}")
 
     def _flush_locked(self) -> None:
+        if self._conn is None or self._sock is None:
+            return
         data = self._conn.data_to_send()
         if data:
             self._sock.sendall(data)
@@ -208,9 +240,14 @@ class H2ClientManager:
             )
 
     # ------------------------------------------------------------------ 动作
-    def resume(self, stream_id: int) -> dict:
-        """继续一路暂停的流：先消费已缓冲数据，再沿原流接收剩余部分。"""
+    def resume(self, stream_id: int, generation: int | None = None) -> dict:
+        """继续一路暂停的流：先消费已缓冲数据，再沿原流接收剩余部分。
+
+        携带的 generation 必须是当前轮；复位前发出的请求若在复位后才到，
+        会以 ExpiredOperationError 拒绝，本轮同号流保持原状。
+        """
         with self._lock:
+            self._generation_for(stream_id, generation)
             state = self._streams.get(stream_id)
             if state is None:
                 raise KeyError(stream_id)
@@ -229,9 +266,13 @@ class H2ClientManager:
                 self._finalize_locked(state)
             return self.status()
 
-    def cancel(self, stream_id: int) -> dict:
-        """取消一路流：RST_STREAM + 释放缓冲和文件句柄，连接保持。"""
+    def cancel(self, stream_id: int, generation: int | None = None) -> dict:
+        """取消一路流：RST_STREAM + 释放缓冲和文件句柄，连接保持。
+
+        与 resume 相同，过期的旧轮请求会被拒绝，不影响本轮同号流。
+        """
         with self._lock:
+            self._generation_for(stream_id, generation)
             state = self._streams.get(stream_id)
             if state is None:
                 raise KeyError(stream_id)
@@ -249,13 +290,31 @@ class H2ClientManager:
             return self.status()
 
     def reset_demo(self) -> dict:
-        """彻底复位：关连接、释放所有流，下一次 start_demo 会新建连接。"""
+        """彻底复位：关连接、释放所有流，下一次 start_demo 会新建连接。
+
+        复位立即生效，不等待旧读线程退出；旧连接随后的断开/迟到事件
+        因代际号不匹配被丢弃，不会影响复位后新建的连接。
+        """
         with self._lock:
             self._teardown_locked()
+            self._conn_epoch += 1  # 立即作废旧连接的读循环与其迟到事件
             self._streams.clear()
             self._demo_started = False
-            self._note("演示已复位")
+            self._generation += 1
+            self._connect_error = None
+            self._note(f"演示已复位，进入第 {self._generation} 轮"
+                       f"（旧连接编号已失效）")
             return self.status()
+
+    def _generation_for(self, stream_id: int, generation: int | None) -> None:
+        """校验操作轮次；携带的轮次号不是当前轮即视为过期，不得影响本轮同号流。
+
+        未携带轮次号的调用（如进程内直接调用 manager）视为操作当前轮。
+        """
+        if generation is not None and generation != self._generation:
+            raise ExpiredOperationError(
+                stream_id, generation, self._generation
+            )
 
     def _release_stream_locked(self, state: StreamState, canceled: bool) -> None:
         if state._fh is not None:
@@ -269,19 +328,33 @@ class H2ClientManager:
         self._note(f"流 {state.stream_id} 释放 {buffered_len} 字节缓冲"
                    + ("及文件句柄" if canceled else ""))
 
-    def _teardown_locked(self) -> None:
+    def _teardown_locked(self, epoch: int | None = None) -> None:
+        """关闭当前连接并让本轮流失效。
+
+        epoch 不为 None 时表示「第 epoch 代连接自己报的断开」：若它已不是
+        当前连接（例如复位后旧读线程才醒来），直接忽略，绝不动新连接。
+        """
+        if epoch is not None and epoch != self._conn_epoch:
+            return
         for state in self._streams.values():
             if state._fh is not None:
                 state._fh.close()
                 state._fh = None
         self._connected = False
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+        sock = self._sock
         self._sock = None
         self._conn = None
+        if sock is not None:
+            # shutdown 能可靠唤醒仍阻塞在 recv() 的旧读线程（close 单独做不到），
+            # 让它立即退出，避免旧线程与复位后复用的 fd 相互干扰
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         self._wakeup.set()
 
     # ------------------------------------------------------------------ 消费
@@ -322,47 +395,64 @@ class H2ClientManager:
         )
 
     # ------------------------------------------------------------------ 读循环
-    def _read_loop(self) -> None:
+    def _read_loop(self, epoch: int, sock: socket.socket) -> None:
+        """读取第 epoch 代连接的帧。
+
+        本循环只持有建连时的 socket/连接对象；复位后新连接会占用
+        self._sock/self._conn，因此这里的一切收尾都必须带 epoch，
+        确保旧线程醒来时的断开消息不会关掉新连接。
+        """
         while True:
             with self._lock:
-                sock = self._sock
-                conn = self._conn
-            if sock is None:
-                return
+                if epoch != self._conn_epoch:
+                    # 已被复位或已被更新的连接取代：安静退出，不做任何收尾
+                    return
             try:
                 data = sock.recv(65535)
             except OSError as exc:
                 with self._lock:
+                    if epoch != self._conn_epoch:
+                        return
                     self._connect_error = f"socket 读取失败: {exc}"
-                    self._teardown_locked()
+                    self._teardown_locked(epoch)
                 return
             if not data:
                 with self._lock:
+                    if epoch != self._conn_epoch:
+                        return
                     self._connect_error = "对端关闭了连接"
-                    self._teardown_locked()
+                    self._teardown_locked(epoch)
                 return
             with self._lock:
-                if self._conn is None:
+                if epoch != self._conn_epoch:
+                    return
+                conn = self._conn
+                if conn is None:
                     return
                 try:
-                    events = self._conn.receive_data(data)
+                    events = conn.receive_data(data)
                 except Exception as exc:
                     self._connect_error = f"h2 解析失败: {exc}"
-                    self._teardown_locked()
+                    self._teardown_locked(epoch)
                     return
                 for event in events:
                     try:
-                        self._handle_event_locked(event)
+                        self._handle_event_locked(event, epoch)
                     except Exception:
                         LOG.exception("event handling failed: %s", event)
                 try:
                     self._flush_locked()
                 except OSError as exc:
+                    if epoch != self._conn_epoch:
+                        return
                     self._connect_error = f"socket 写入失败: {exc}"
-                    self._teardown_locked()
+                    self._teardown_locked(epoch)
                     return
 
-    def _handle_event_locked(self, event) -> None:
+    def _handle_event_locked(self, event, epoch: int) -> None:
+        # 迟到事件（复位前旧连接上的）一律丢弃：流号会从头复用，不能串轮
+        if epoch != self._conn_epoch:
+            return
         if isinstance(event, ResponseReceived):
             headers = {k: v for k, v in event.headers}
             state = self._streams.get(event.stream_id)
@@ -419,7 +509,7 @@ class H2ClientManager:
             self._connect_error = (
                 f"对端终止连接 (error_code={event.error_code})"
             )
-            self._teardown_locked()
+            self._teardown_locked(epoch)
 
     def _stream_inbound_window_locked(self, state: StreamState) -> int:
         """本端作为接收方，该流还能接收多少 DATA（真正的流控余量）。
@@ -445,6 +535,8 @@ class H2ClientManager:
                 "connected": self._connected,
                 "connect_error": self._connect_error,
                 "demo_started": self._demo_started,
+                "generation": self._generation,
+                "connection_epoch": self._conn_epoch,
                 "max_buffered_per_stream": MAX_BUFFERED,
                 "connection_inbound_window": (
                     self._conn.inbound_flow_control_window

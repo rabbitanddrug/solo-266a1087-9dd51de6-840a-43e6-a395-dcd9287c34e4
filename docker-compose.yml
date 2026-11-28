@@ -6,17 +6,40 @@ services:
       H2DEMO_LOG_LEVEL: INFO
     expose:
       - "8080"
+    # h2c 无 REST 健康接口，用容器内 TCP 连通性判断发送端已开始监听
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
     restart: unless-stopped
 
   receiver:
     build: ./receiver
     container_name: h2demo-receiver
+    # 等发送端真正开始监听后再启动接收端，避免首次打开页面时连接被拒
     depends_on:
-      - sender
+      sender:
+        condition: service_healthy
     environment:
       H2DEMO_SENDER_HOST: sender
       H2DEMO_SENDER_PORT: "8080"
       H2DEMO_LOG_LEVEL: INFO
     ports:
       - "5000:5000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/status', 2).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
     restart: unless-stopped
